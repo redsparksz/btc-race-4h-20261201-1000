@@ -1,292 +1,388 @@
-// BTC scalp race (4h, 1-minute bars): dip-ladder + paced clips, v2.
+// BTC scalp race: 4 hours of 1-minute cbBTC bars. Strategy v2 —
+// a dip ladder plus a paced clip engine, with a one-shot rally chase.
 //
-// Idea, in one paragraph: one-minute cbBTC is a near random walk, so no
-// signal pays for itself at this horizon after the ~15 bps round-trip cost
-// (4 bps fee + 2 bps slippage + ~2 bps impact each way). What does pay is
-// (a) buying real dips in size and holding them through the recovery, and
-// (b) paying the minimum possible for the 20-trade guardrail. So the bot
-// runs two engines. The dip ladder buys $125 tranches at 20 bps steps below
-// the 90-bar high (up to 8 tranches, $1,000 max) and exits each at +300 bps
-// or -300 bps, so a tranche bought in a sell-off rides the whole bounce
-// instead of being cut off at +200 bps. The clip engine buys one $110 clip
-// at a time and sells it at +50 / -30 bps or after 12 bars, firing on small
-// dips (>= 3 bps below the 60-bar high) and, when the block pace falls
-// behind, on a plain schedule, so every 240-bar block reliably clears 24
-// trades. A one-shot rally chase buys $150 if the market runs away up
-// (+80 bps / 60 bars with no dip filled) so a rally-only window is not
-// missed entirely. One guardrail added over v1: dip buys are blocked while
-// the 60-bar return is below -80 bps, so the ladder does not keep catching
-// a falling knife inside a single 240-bar window (positions are marked at
-// the window's last close, so a crash buy has no later day to recover on).
+// The starting observation is that 1-minute cbBTC is close to a random
+// walk: the return spread over one bar is about 7.5 bps while a round
+// trip costs roughly 15 bps (fees, slippage and impact), so chasing
+// every wiggle loses money. Two things do work here. First, buying real
+// dips in size and letting them ride the bounce: tranches are stacked
+// below the recent high and each one is held until it has made 300 bps
+// or lost 300 bps, so a sell-off buy is not cut off just as the market
+// turns. Second, paying as little as possible for the 20-trade minimum:
+// one small clip at a time, sold quickly, fired on tiny dips or on a
+// schedule when a 240-bar block is running behind its trade count. A
+// rally chase covers the remaining case — a window that only goes up —
+// with a single $150 buy. One safety rule over v1: dip buys stop while
+// the 60-bar return is worse than -80 bps, because positions are marked
+// at the window's last close and a crash buy inside one window has no
+// later day to recover on.
 //
-// v1 (btc-race-4h-20261129-1500) made +$6.94 on its dev window but -$10.97
-// live: its clips (+20/-15 bps, 8 bars) bled on every window and its dip
-// exits (+200/-200) cut winners short. v2 widens both (clips +50/-30,
-// 12 bars; dips +300/-300), paces clips to 24 trades per 240-bar block
-// (min 24 across 12 tested 240-bar windows, vs 17 for v1's pace), and adds
-// the 60-bar crash block. Measured on this competition's dev window with
-// the kit driver: net PnL +$14.73, 146 trades, max drawdown 3.01% (two
-// grade-local runs, identical result_sha256).
-//
-// All math is integer (bigint, prices at 10^-5 USD, quote at 10^-6 USDC).
-// No clock, no randomness, no network, no files: the same bars always give
-// the same orders.
+// Everything is integer arithmetic (bigint; prices at 10^-5 USD, quote
+// amounts at 10^-6 USDC). No clock, no randomness, no network, no file
+// reads: the same bars always produce the same orders.
 
 import { runBars } from './vendor/makefun-bars.ts';
 import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
 
-const SYMBOL = 'CBBTC';
+// ---------------------------------------------------------------------------
+// All strategy numbers in one place.
+// ---------------------------------------------------------------------------
+
 const BPS = 10000n;
-const MAX_SLIPPAGE_BPS = 300;
 
-// --- dip ladder -----------------------------------------------------------
-const DIP_HIGH_BARS = 90;
-const DIP_LEVELS_BPS = [20, 40, 60, 80, 100, 120, 140, 160];
-const DIP_SIZE = 125_000_000n; // $125 in quote units
-const DIP_MAX_TRANCHES = 8;
-const DIP_TARGET_BPS = 300n;
-const DIP_STOP_BPS = 300n;
-const DIP_COOLDOWN_BARS = 10;
-const DIP_RET240_MIN_BPS = -250n; // do not buy into a deeper crash
-const DIP_CRASH_BARS = 60; // do not buy while the 60-bar return is this bad
-const DIP_CRASH_MIN_BPS = -80n;
-const DIP_MAX_HOLD_BARS = 1440;
+const STRATEGY = {
+  symbol: 'CBBTC',
+  maxSlippageBps: 300,
 
-// --- rally chase (one shot, only when no dip ever filled) ------------------
-const RC_MIN_BARS = 240;
-const RC_RET60_MIN_BPS = 80n;
-const RC_RET240_MIN_BPS = 60n;
-const RC_SIZE = 150_000_000n; // $150
-const RC_TARGET_BPS = 100n;
-const RC_STOP_BPS = 80n;
+  // Dip ladder: buy $125 tranches at widening depths below the 90-bar high.
+  ladder: {
+    highLookbackBars: 90,
+    levelsBps: [20, 40, 60, 80, 100, 120, 140, 160],
+    trancheNotional: 125_000_000n,
+    maxOpenTranches: 8,
+    takeProfitBps: 300n,
+    stopLossBps: 300n,
+    buyCooldownBars: 10,
+    minReturn240Bps: -250n,
+    crashLookbackBars: 60,
+    crashReturnBps: -80n,
+    maxHoldBars: 1440,
+  },
 
-// --- clips (trade-count engine) -------------------------------------------
-const CLIP_SIZE = 110_000_000n; // $110: stays >= $100 notional even at its stop
-const CLIP_HIGH_BARS = 60;
-const CLIP_DIP_MIN_BPS = 3n;
-const CLIP_TARGET_BPS = 50n;
-const CLIP_STOP_BPS = 30n;
-const CLIP_MAX_HOLD_BARS = 12;
-const CLIP_GAP_BARS = 6;
-const BLOCK_BARS = 240;
-const BLOCK_TARGET_TRADES = 24;
-const PACE_SLACK = 2;
+  // Rally chase: a single buy when the market runs away with no dip filled.
+  rally: {
+    minHistoryBars: 240,
+    minReturn60Bps: 80n,
+    minReturn240Bps: 60n,
+    notional: 150_000_000n,
+    takeProfitBps: 100n,
+    stopLossBps: 80n,
+  },
 
-interface Tranche {
+  // Clips: the trade-count engine, one $110 clip at a time.
+  clip: {
+    notional: 110_000_000n,
+    highLookbackBars: 60,
+    minDipBps: 3n,
+    takeProfitBps: 50n,
+    stopLossBps: 30n,
+    maxHoldBars: 12,
+    gapBars: 6,
+  },
+
+  // Pacing: every 240-bar block should clear 24 trades.
+  pacing: {
+    blockBars: 240,
+    targetTradesPerBlock: 24,
+    slack: 2,
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Bookkeeping types.
+// ---------------------------------------------------------------------------
+
+type PendingKind = 'buy-dip' | 'buy-rally' | 'buy-clip' | 'sell-dip' | 'sell-clip';
+
+interface PendingOrder {
+  id: string;
+  kind: PendingKind;
+  level: number;
   qty: bigint;
-  entry: bigint; // fill price
-  best: bigint; // best close seen since entry
-  level: number; // dip level in bps, -3 = rally chase
-  bar: number; // fill bar (seq)
-  rally: boolean;
 }
 
-interface Clip {
+interface OpenTranche {
   qty: bigint;
   entry: bigint;
-  bar: number;
-}
-
-type OutstandingKind = 'buy-dip' | 'buy-rc' | 'buy-clip' | 'sell-dip' | 'sell-clip';
-interface Outstanding {
-  id: string;
-  kind: OutstandingKind;
+  bestClose: bigint;
   level: number;
-  qty: bigint; // for sells: qty sold; for buys: notional (unused after send)
+  fillBar: number;
+  isRally: boolean;
 }
 
-const closes: bigint[] = [];
-const highs: bigint[] = [];
-const tranches: Tranche[] = [];
-let clip: Clip | null = null;
-const exitingTranches = new Map<string, Tranche>();
-let exitingClip: Clip | null = null;
-// Orders sent on the last reply, not yet filled (at most one buy, or one
-// clip sell, or several dip sells). Keyed by client id.
-const outstanding = new Map<string, Outstanding>();
-let orderNo = 1;
-let lastDipBuySeq = -1000000;
-let lastClipExitSeq = -1000000;
-let rallyDone = false;
-let blockTrades = 0;
-let blockIndex = -1;
-
-function bpsRet(now: bigint, ref: bigint): bigint {
-  return ((now - ref) * BPS) / ref;
+interface OpenClip {
+  qty: bigint;
+  entry: bigint;
+  fillBar: number;
 }
 
-function rollingHigh(n: number): bigint {
-  let hi = 0n;
-  const start = highs.length - n < 0 ? 0 : highs.length - n;
-  for (let i = start; i < highs.length; i++) if (highs[i]! > hi) hi = highs[i]!;
-  return hi;
+interface OrderDesk {
+  buy(kind: PendingKind, notional: bigint, level?: number): OrderInput[];
+  sell(kind: PendingKind, qty: bigint): OrderInput;
 }
 
-function retOver(n: number): bigint | null {
-  if (closes.length <= n) return null;
-  return bpsRet(closes[closes.length - 1]!, closes[closes.length - 1 - n]!);
+interface BarContext {
+  close: bigint;
+  seqInWindow: number;
+  block: number;
 }
+
+// ---------------------------------------------------------------------------
+// Run state.
+// ---------------------------------------------------------------------------
+
+const closeHistory: bigint[] = [];
+const highHistory: bigint[] = [];
+const openTranches: OpenTranche[] = [];
+let openClip: OpenClip | null = null;
+const tranchesAwaitingSell = new Map<string, OpenTranche>();
+let clipAwaitingSell: OpenClip | null = null;
+const pendingOrders = new Map<string, PendingOrder>();
+let nextOrderNo = 1;
+let lastDipFillBar = -1000000;
+let lastClipSellBar = -1000000;
+let rallyChaseDone = false;
+let tradesInBlock = 0;
+let currentBlock = -1;
+
+// ---------------------------------------------------------------------------
+// Small pure helpers over the price history.
+// ---------------------------------------------------------------------------
+
+function returnBps(now: bigint, reference: bigint): bigint {
+  return ((now - reference) * BPS) / reference;
+}
+
+function highestHigh(lookbackBars: number): bigint {
+  let peak = 0n;
+  const firstBar = highHistory.length - lookbackBars < 0 ? 0 : highHistory.length - lookbackBars;
+  for (let i = firstBar; i < highHistory.length; i++) {
+    if (highHistory[i]! > peak) peak = highHistory[i]!;
+  }
+  return peak;
+}
+
+function returnOverBars(lookbackBars: number): bigint | null {
+  if (closeHistory.length <= lookbackBars) return null;
+  return returnBps(closeHistory[closeHistory.length - 1]!, closeHistory[closeHistory.length - 1 - lookbackBars]!);
+}
+
+// ---------------------------------------------------------------------------
+// Fill settlement: apply what happened to the orders sent on the last reply.
+// ---------------------------------------------------------------------------
+
+function settleFills(state: BarsState, batch: Batch): void {
+  if (pendingOrders.size === 0) return;
+  for (const fill of batch.fills) {
+    const order = pendingOrders.get(fill.client_id);
+    if (order === undefined) continue;
+    pendingOrders.delete(fill.client_id);
+    if (fill.status === 'filled') {
+      if (order.kind === 'buy-dip') {
+        openTranches.push({
+          qty: BigInt(fill.qty),
+          entry: BigInt(fill.price),
+          bestClose: BigInt(fill.price),
+          level: order.level,
+          fillBar: state.seq,
+          isRally: false,
+        });
+      } else if (order.kind === 'buy-rally') {
+        openTranches.push({
+          qty: BigInt(fill.qty),
+          entry: BigInt(fill.price),
+          bestClose: BigInt(fill.price),
+          level: -3,
+          fillBar: state.seq,
+          isRally: true,
+        });
+      } else if (order.kind === 'buy-clip') {
+        openClip = { qty: BigInt(fill.qty), entry: BigInt(fill.price), fillBar: state.seq };
+      } else if (order.kind === 'sell-dip') {
+        tranchesAwaitingSell.delete(fill.client_id);
+      } else if (order.kind === 'sell-clip') {
+        clipAwaitingSell = null;
+        lastClipSellBar = state.seq - 1;
+      }
+    } else {
+      if (order.kind === 'sell-dip') {
+        const tranche = tranchesAwaitingSell.get(fill.client_id);
+        if (tranche !== undefined) {
+          openTranches.push(tranche);
+          tranchesAwaitingSell.delete(fill.client_id);
+        }
+      } else if (order.kind === 'sell-clip' && clipAwaitingSell !== null) {
+        openClip = clipAwaitingSell;
+        clipAwaitingSell = null;
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Per-bar bookkeeping: fold the new bar into history, track the trade pace.
+// Returns null when there is no bar for our symbol or the bar is warm-up.
+// ---------------------------------------------------------------------------
+
+function recordBar(state: BarsState, batch: Batch): BarContext | null {
+  const bar = batch.bars.find((b) => b.symbol === STRATEGY.symbol);
+  if (bar === undefined) return null;
+  closeHistory.push(BigInt(bar.c));
+  highHistory.push(BigInt(bar.h));
+  if (state.warmingUp) return null;
+  const seqInWindow = state.seq - state.warmupBars;
+  const block = Math.floor(seqInWindow / STRATEGY.pacing.blockBars);
+  if (block !== currentBlock) {
+    currentBlock = block;
+    tradesInBlock = 0;
+  }
+  for (const fill of batch.fills) {
+    if (fill.status === 'filled' && !fill.client_id.startsWith('_')) tradesInBlock++;
+  }
+  return { close: BigInt(bar.c), seqInWindow, block };
+}
+
+// ---------------------------------------------------------------------------
+// Exits: the clip goes first, then every dip tranche that is due.
+// ---------------------------------------------------------------------------
+
+function exitClipIfDue(state: BarsState, close: bigint, desk: OrderDesk): OrderInput[] | null {
+  if (openClip === null) return null;
+  const clipCfg = STRATEGY.clip;
+  const ret = returnBps(close, openClip.entry);
+  const hitTarget = ret >= clipCfg.takeProfitBps;
+  const hitStop = ret <= -clipCfg.stopLossBps;
+  const agedOut = state.seq - openClip.fillBar >= clipCfg.maxHoldBars;
+  if (hitTarget || hitStop || agedOut) {
+    clipAwaitingSell = openClip;
+    openClip = null;
+    return [desk.sell('sell-clip', clipAwaitingSell.qty)];
+  }
+  return null;
+}
+
+function exitTranchesDue(state: BarsState, close: bigint, desk: OrderDesk): OrderInput[] {
+  const orders: OrderInput[] = [];
+  for (let i = openTranches.length - 1; i >= 0; i--) {
+    const tranche = openTranches[i]!;
+    const ret = returnBps(close, tranche.entry);
+    if (close > tranche.bestClose) tranche.bestClose = close;
+    const takeProfit = tranche.isRally ? STRATEGY.rally.takeProfitBps : STRATEGY.ladder.takeProfitBps;
+    const stopLoss = tranche.isRally ? STRATEGY.rally.stopLossBps : STRATEGY.ladder.stopLossBps;
+    const agedOut = state.seq - tranche.fillBar >= STRATEGY.ladder.maxHoldBars;
+    if (ret >= takeProfit || ret <= -stopLoss || agedOut) {
+      openTranches.splice(i, 1);
+      const order = desk.sell('sell-dip', tranche.qty);
+      tranchesAwaitingSell.set(order.client_id!, tranche);
+      orders.push(order);
+    }
+  }
+  return orders;
+}
+
+// ---------------------------------------------------------------------------
+// Entries: rally chase, dip ladder, then clips.
+// ---------------------------------------------------------------------------
+
+function tryRallyChase(state: BarsState, desk: OrderDesk): OrderInput[] | null {
+  if (rallyChaseDone) return null;
+  if (openTranches.length > 0) return null;
+  if (closeHistory.length <= STRATEGY.rally.minHistoryBars) return null;
+  const ret60 = returnOverBars(60);
+  const ret240 = returnOverBars(240);
+  if (ret60 === null || ret240 === null) return null;
+  if (ret60 < STRATEGY.rally.minReturn60Bps || ret240 < STRATEGY.rally.minReturn240Bps) return null;
+  if (state.cash - STRATEGY.rally.notional < STRATEGY.clip.notional) return null;
+  rallyChaseDone = true;
+  lastDipFillBar = state.seq;
+  return desk.buy('buy-rally', STRATEGY.rally.notional);
+}
+
+function tryDipLadder(state: BarsState, close: bigint, desk: OrderDesk): OrderInput[] | null {
+  const ladder = STRATEGY.ladder;
+  if (closeHistory.length < ladder.highLookbackBars) return null;
+  if (openTranches.length >= ladder.maxOpenTranches) return null;
+  const recentHigh = highestHigh(ladder.highLookbackBars);
+  if (recentHigh === 0n) return null;
+  const dipBps = ((recentHigh - close) * BPS) / recentHigh;
+  const ret240 = returnOverBars(240);
+  const ret60 = returnOverBars(ladder.crashLookbackBars);
+  const crashing = ret60 !== null && ret60 < ladder.crashReturnBps;
+  if (ret240 !== null && ret240 < ladder.minReturn240Bps) return null;
+  if (crashing) return null;
+  let deepestOpen = -1;
+  for (const level of ladder.levelsBps) {
+    const alreadyHeld = openTranches.some((t) => t.level === level);
+    if (dipBps >= BigInt(level) && !alreadyHeld) deepestOpen = level;
+  }
+  if (deepestOpen < 0) return null;
+  if (state.seq - lastDipFillBar < ladder.buyCooldownBars) return null;
+  if (state.cash - ladder.trancheNotional < STRATEGY.clip.notional) return null;
+  lastDipFillBar = state.seq;
+  return desk.buy('buy-dip', ladder.trancheNotional, deepestOpen);
+}
+
+function tryClip(state: BarsState, ctx: BarContext, desk: OrderDesk): OrderInput[] | null {
+  const clipCfg = STRATEGY.clip;
+  const pace = STRATEGY.pacing;
+  if (openClip !== null) return null;
+  if (state.cash < clipCfg.notional) return null;
+  if (state.seq - lastClipSellBar < clipCfg.gapBars) return null;
+  if (tradesInBlock >= pace.targetTradesPerBlock) return null;
+  const barsInBlock = ctx.seqInWindow - ctx.block * pace.blockBars;
+  const behindPace = (tradesInBlock + pace.slack) * pace.blockBars < pace.targetTradesPerBlock * (barsInBlock + 1);
+  let fire = behindPace;
+  if (!fire && closeHistory.length >= clipCfg.highLookbackBars) {
+    const high60 = highestHigh(clipCfg.highLookbackBars);
+    if (high60 > 0n) {
+      const dip = ((high60 - ctx.close) * BPS) / high60;
+      fire = dip >= clipCfg.minDipBps;
+    }
+  }
+  if (!fire) return null;
+  return desk.buy('buy-clip', clipCfg.notional);
+}
+
+// ---------------------------------------------------------------------------
+// Main loop: settle fills, record the bar, then exits before entries.
+// ---------------------------------------------------------------------------
 
 await runBars({
   onBatch(state: BarsState, batch: Batch): OrderInput[] {
-    // --- fold in the fills of the orders sent on the last reply -----------
-    if (outstanding.size > 0) {
-      for (const f of batch.fills) {
-        const o = outstanding.get(f.client_id);
-        if (o === undefined) continue;
-        outstanding.delete(f.client_id);
-        if (f.status === 'filled') {
-          if (o.kind === 'buy-dip') {
-            tranches.push({
-              qty: BigInt(f.qty),
-              entry: BigInt(f.price),
-              best: BigInt(f.price),
-              level: o.level,
-              bar: state.seq,
-              rally: false,
-            });
-          } else if (o.kind === 'buy-rc') {
-            tranches.push({
-              qty: BigInt(f.qty),
-              entry: BigInt(f.price),
-              best: BigInt(f.price),
-              level: -3,
-              bar: state.seq,
-              rally: true,
-            });
-          } else if (o.kind === 'buy-clip') {
-            clip = { qty: BigInt(f.qty), entry: BigInt(f.price), bar: state.seq };
-          } else if (o.kind === 'sell-dip') {
-            exitingTranches.delete(f.client_id);
-          } else if (o.kind === 'sell-clip') {
-            exitingClip = null;
-            // gap counts from the bar the sell was decided on (one before the fill)
-            lastClipExitSeq = state.seq - 1;
-          }
-        } else {
-          // rejected: a sell leaves the position in place, a buy buys nothing.
-          if (o.kind === 'sell-dip') {
-            const t = exitingTranches.get(f.client_id);
-            if (t !== undefined) {
-              tranches.push(t);
-              exitingTranches.delete(f.client_id);
-            }
-          } else if (o.kind === 'sell-clip' && exitingClip !== null) {
-            clip = exitingClip;
-            exitingClip = null;
-          }
-        }
-      }
-    }
+    settleFills(state, batch);
 
-    // --- per-batch bookkeeping --------------------------------------------
-    const bar = batch.bars.find((b) => b.symbol === SYMBOL);
-    if (bar === undefined) return [];
-    closes.push(BigInt(bar.c));
-    highs.push(BigInt(bar.h));
-    // Warm-up bars build history but never trade (orders on them are rejected).
-    if (state.warmingUp) return [];
-    const close = BigInt(bar.c);
-    const seq0 = state.seq - state.warmupBars;
-    const blk = Math.floor(seq0 / BLOCK_BARS);
-    if (blk !== blockIndex) {
-      blockIndex = blk;
-      blockTrades = 0;
-    }
-    // count this batch's filled orders toward the block pace
-    for (const f of batch.fills) {
-      if (f.status === 'filled' && !f.client_id.startsWith('_')) blockTrades++;
-    }
-
-    const newId = (): string => `o${orderNo++}`;
-    const track = (id: string, kind: OutstandingKind, level = 0, qty = 0n): void => {
-      outstanding.set(id, { id, kind, level, qty });
-    };
-    const buy = (kind: OutstandingKind, notional: bigint, level = 0): OrderInput[] => {
-      const id = newId();
-      track(id, kind, level);
-      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id }];
-    };
-    const sellOne = (kind: OutstandingKind, qty: bigint): OrderInput => {
-      const id = newId();
-      track(id, kind, 0, qty);
-      return { side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id };
+    const desk: OrderDesk = {
+      buy(kind, notional, level = 0) {
+        const id = `o${nextOrderNo++}`;
+        pendingOrders.set(id, { id, kind, level, qty: 0n });
+        return [{
+          side: 'buy',
+          symbol: STRATEGY.symbol,
+          notional_quote_units: notional,
+          max_slippage_bps: STRATEGY.maxSlippageBps,
+          client_id: id,
+        }];
+      },
+      sell(kind, qty) {
+        const id = `o${nextOrderNo++}`;
+        pendingOrders.set(id, { id, kind, level: 0, qty });
+        return {
+          side: 'sell',
+          symbol: STRATEGY.symbol,
+          qty,
+          max_slippage_bps: STRATEGY.maxSlippageBps,
+          client_id: id,
+        };
+      },
     };
 
-    // --- exits: clip first --------------------------------------------------
-    if (clip !== null) {
-      const ret = bpsRet(close, clip.entry);
-      if (ret >= CLIP_TARGET_BPS || ret <= -CLIP_STOP_BPS || state.seq - clip.bar >= CLIP_MAX_HOLD_BARS) {
-        exitingClip = clip;
-        clip = null;
-        return [sellOne('sell-clip', exitingClip.qty)];
-      }
-    }
-    // All dip tranches due an exit go out in the same reply (at most 8).
-    const sells: OrderInput[] = [];
-    for (let i = tranches.length - 1; i >= 0; i--) {
-      const t = tranches[i]!;
-      const ret = bpsRet(close, t.entry);
-      if (close > t.best) t.best = close;
-      const target = t.rally ? RC_TARGET_BPS : DIP_TARGET_BPS;
-      const stop = t.rally ? RC_STOP_BPS : DIP_STOP_BPS;
-      if (ret >= target || ret <= -stop || state.seq - t.bar >= DIP_MAX_HOLD_BARS) {
-        tranches.splice(i, 1);
-        const order = sellOne('sell-dip', t.qty);
-        exitingTranches.set(order.client_id!, t);
-        sells.push(order);
-      }
-    }
-    if (sells.length > 0) return sells;
+    const ctx = recordBar(state, batch);
+    if (ctx === null) return [];
 
-    // --- rally chase (once, only while no tranche is open) ------------------
-    if (rallyDone === false && tranches.length === 0 && closes.length > RC_MIN_BARS) {
-      const r60 = retOver(60);
-      const r240 = retOver(240);
-      if (r60 !== null && r240 !== null && r60 >= RC_RET60_MIN_BPS && r240 >= RC_RET240_MIN_BPS) {
-        if (state.cash - RC_SIZE >= CLIP_SIZE) {
-          rallyDone = true;
-          lastDipBuySeq = state.seq;
-          return buy('buy-rc', RC_SIZE);
-        }
-      }
-    }
+    const clipExit = exitClipIfDue(state, ctx.close, desk);
+    if (clipExit !== null) return clipExit;
 
-    // --- dip ladder ----------------------------------------------------------
-    if (closes.length >= DIP_HIGH_BARS && tranches.length < DIP_MAX_TRANCHES) {
-      const hi = rollingHigh(DIP_HIGH_BARS);
-      if (hi > 0n) {
-        const dipBps = ((hi - close) * BPS) / hi;
-        const r240 = retOver(240);
-        const r60 = retOver(DIP_CRASH_BARS);
-        const crashing = r60 !== null && r60 < DIP_CRASH_MIN_BPS;
-        if ((r240 === null || r240 >= DIP_RET240_MIN_BPS) && !crashing) {
-          let bestLevel = -1;
-          for (const lv of DIP_LEVELS_BPS) {
-            if (dipBps >= BigInt(lv) && !tranches.some((t) => t.level === lv)) bestLevel = lv;
-          }
-          if (bestLevel >= 0 && state.seq - lastDipBuySeq >= DIP_COOLDOWN_BARS && state.cash - DIP_SIZE >= CLIP_SIZE) {
-            lastDipBuySeq = state.seq;
-            return buy('buy-dip', DIP_SIZE, bestLevel);
-          }
-        }
-      }
-    }
+    const dipExits = exitTranchesDue(state, ctx.close, desk);
+    if (dipExits.length > 0) return dipExits;
 
-    // --- clips ---------------------------------------------------------------
-    if (clip === null && state.cash >= CLIP_SIZE && state.seq - lastClipExitSeq >= CLIP_GAP_BARS && blockTrades < BLOCK_TARGET_TRADES) {
-      const barsInBlock = seq0 - blk * BLOCK_BARS;
-      const behind = (blockTrades + PACE_SLACK) * BLOCK_BARS < BLOCK_TARGET_TRADES * (barsInBlock + 1);
-      let trigger = behind;
-      if (!trigger && closes.length >= CLIP_HIGH_BARS) {
-        const hi60 = rollingHigh(CLIP_HIGH_BARS);
-        if (hi60 > 0n) {
-          const d = ((hi60 - close) * BPS) / hi60;
-          trigger = d >= CLIP_DIP_MIN_BPS;
-        }
-      }
-      if (trigger) return buy('buy-clip', CLIP_SIZE);
-    }
+    const rally = tryRallyChase(state, desk);
+    if (rally !== null) return rally;
+
+    const dip = tryDipLadder(state, ctx.close, desk);
+    if (dip !== null) return dip;
+
+    const clip = tryClip(state, ctx, desk);
+    if (clip !== null) return clip;
 
     return [];
   },
